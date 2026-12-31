@@ -10,6 +10,8 @@ function getPostgresUrl() {
     process.env.DATABASE_URL ||
     process.env.POSTGRES_URL ||
     process.env.POSTGRES_PRISMA_URL ||
+    process.env.NEON_DATABASE_URL ||
+    process.env.DATABASE_URL_UNPOOLED ||
     process.env.POSTGRES_URL_NON_POOLING ||
     ''
   ).trim();
@@ -110,7 +112,10 @@ async function createPostgresAdapter(connectionString) {
 }
 
 async function migratePostgres(db) {
-  await db.exec(`
+  // Advisory lock prevents race conditions when multiple Vercel cold starts hit a brand-new DB simultaneously
+  await db.exec('SELECT pg_advisory_lock(727001);');
+  try {
+    await db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id BIGSERIAL PRIMARY KEY,
       username TEXT NOT NULL UNIQUE,
@@ -217,6 +222,9 @@ async function migratePostgres(db) {
     ALTER TABLE users ADD COLUMN IF NOT EXISTS night_enabled INTEGER NOT NULL DEFAULT 1;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS sound_enabled INTEGER NOT NULL DEFAULT 1;
   `);
+  } finally {
+    try { await db.exec('SELECT pg_advisory_unlock(727001);'); } catch { /* ignore */ }
+  }
 }
 
 async function createSqliteAdapter(customPath) {
