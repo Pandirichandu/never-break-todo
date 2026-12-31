@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadEnvFile } from './env.js';
-import { getDb } from './db.js';
+import { getDb, isPostgresMode } from './db.js';
 import { getAuthUser } from './auth.js';
 import { HttpError, sendJson } from './http.js';
 import { handleAuthRoutes } from './routes/auth.js';
@@ -34,7 +34,7 @@ const MIME_TYPES = {
   '.apk': 'application/vnd.android.package-archive',
 };
 
-function applySecurityHeaders(res, req) {
+export function applySecurityHeaders(res, req) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
@@ -49,6 +49,72 @@ function applySecurityHeaders(res, req) {
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  }
+}
+
+export async function handleApiRequest(req, res) {
+  applySecurityHeaders(res, req);
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    return res.end();
+  }
+
+  try {
+    const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const rawPathname = urlObj.pathname;
+    const pathname = rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '') : rawPathname;
+
+    if (pathname === '/api/health' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        ok: true,
+        app: 'Never Break',
+        db: isPostgresMode() ? 'postgres' : (process.env.VERCEL ? 'unconfigured' : 'sqlite'),
+        time: new Date().toISOString(),
+      });
+    }
+
+    if (pathname === '/api/config' && req.method === 'GET') {
+      const googleClientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
+      const hasApk = fs.existsSync(APK_PATH);
+      return sendJson(res, 200, {
+        appName: 'Never Break',
+        googleEnabled: Boolean(googleClientId),
+        googleClientId: googleClientId || null,
+        apkAvailable: hasApk,
+        apkUrl: hasApk ? '/downloads/never-break.apk' : null,
+        dbConfigured: isPostgresMode() || !process.env.VERCEL,
+        defaultTimezone: 'Asia/Kolkata',
+        defaultCheckinTime: '21:00',
+      });
+    }
+
+    const user = await getAuthUser(req);
+
+    if (pathname.startsWith('/api/auth/')) {
+      const handled = await handleAuthRoutes(req, res, pathname, user);
+      if (handled !== false) return;
+    } else if (pathname.startsWith('/api/tasks') || pathname === '/api/notes') {
+      const handled = await handleTaskRoutes(req, res, pathname, urlObj.searchParams, user);
+      if (handled !== false) return;
+    } else if (pathname.startsWith('/api/analytics/')) {
+      const handled = await handleAnalyticsRoutes(req, res, pathname, urlObj.searchParams, user);
+      if (handled !== false) return;
+    } else if (pathname.startsWith('/api/community/')) {
+      const handled = await handleCommunityRoutes(req, res, pathname, user);
+      if (handled !== false) return;
+    }
+
+    console.warn(`[API 404] ${req.method} ${pathname}`);
+    return sendJson(res, 404, { error: 'API endpoint not found.' });
+  } catch (err) {
+    if (err instanceof HttpError) {
+      return sendJson(res, err.status, { error: err.message, code: err.code });
+    }
+    if (err && typeof err.status === 'number') {
+      return sendJson(res, err.status, { error: err.message, code: err.code });
+    }
+    console.error('[server error]', err);
+    return sendJson(res, 500, { error: 'Internal server error.' });
   }
 }
 
@@ -71,7 +137,6 @@ function serveStatic(req, res, pathname) {
 
   let filePath = resolved;
   if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-    // Never fallback for missing assets or API
     if (path.extname(cleanPath)) {
       res.writeHead(404);
       return res.end('Not found');
@@ -105,8 +170,6 @@ function serveStatic(req, res, pathname) {
 }
 
 export function createAppServer() {
-  getDb(); // Initialize schema on startup
-
   return http.createServer(async (req, res) => {
     try {
       applySecurityHeaders(res, req);
@@ -119,43 +182,8 @@ export function createAppServer() {
       const rawPathname = urlObj.pathname;
       const pathname = rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '') : rawPathname;
 
-      if (pathname === '/api/health' && req.method === 'GET') {
-        return sendJson(res, 200, { ok: true, app: 'Never Break', time: new Date().toISOString() });
-      }
-
-      if (pathname === '/api/config' && req.method === 'GET') {
-        const googleClientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
-        const hasApk = fs.existsSync(APK_PATH);
-        return sendJson(res, 200, {
-          appName: 'Never Break',
-          googleEnabled: Boolean(googleClientId),
-          googleClientId: googleClientId || null,
-          apkAvailable: hasApk,
-          apkUrl: hasApk ? '/downloads/never-break.apk' : null,
-          defaultTimezone: 'Asia/Kolkata',
-          defaultCheckinTime: '21:00',
-        });
-      }
-
       if (pathname.startsWith('/api/')) {
-        const user = getAuthUser(req);
-
-        if (pathname.startsWith('/api/auth/')) {
-          const handled = await handleAuthRoutes(req, res, pathname, user);
-          if (handled !== false) return;
-        } else if (pathname.startsWith('/api/tasks') || pathname === '/api/notes') {
-          const handled = await handleTaskRoutes(req, res, pathname, urlObj.searchParams, user);
-          if (handled !== false) return;
-        } else if (pathname.startsWith('/api/analytics/')) {
-          const handled = await handleAnalyticsRoutes(req, res, pathname, urlObj.searchParams, user);
-          if (handled !== false) return;
-        } else if (pathname.startsWith('/api/community/')) {
-          const handled = await handleCommunityRoutes(req, res, pathname, user);
-          if (handled !== false) return;
-        }
-
-        console.warn(`[API 404] ${req.method} ${pathname}`);
-        return sendJson(res, 404, { error: 'API endpoint not found.' });
+        return handleApiRequest(req, res);
       }
 
       if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -165,27 +193,29 @@ export function createAppServer() {
 
       return serveStatic(req, res, pathname);
     } catch (err) {
-      if (err instanceof HttpError) {
-        return sendJson(res, err.status, { error: err.message, code: err.code });
-      }
-      if (err && typeof err.status === 'number') {
-        return sendJson(res, err.status, { error: err.message, code: err.code });
-      }
       console.error('[server error]', err);
       return sendJson(res, 500, { error: 'Internal server error.' });
     }
   });
 }
 
-// Start server when executed directly
+// Start standalone HTTP server when executed directly
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const port = Number(process.env.PORT || 3000);
   const host = process.env.HOST || '0.0.0.0';
-  const server = createAppServer();
-  server.listen(port, host, () => {
-    console.log(`\n  🔥 Never Break is running at http://localhost:${port}`);
-    console.log(`  📱 Installable PWA ready + Google Auth: ${process.env.GOOGLE_CLIENT_ID ? 'ENABLED' : 'ready (set GOOGLE_CLIENT_ID in .env)'}`);
-    console.log(`  📦 Android APK file: ${fs.existsSync(APK_PATH) ? 'AVAILABLE (/downloads/never-break.apk)' : 'build guide ready (scripts/build-apk.md)'}\n`);
-  });
+  getDb()
+    .then(() => {
+      const server = createAppServer();
+      server.listen(port, host, () => {
+        console.log(`\n  🔥 Never Break is running at http://localhost:${port}`);
+        console.log(`  🗄️  Database: ${isPostgresMode() ? 'PostgreSQL (cloud)' : 'SQLite (local)'}`);
+        console.log(`  📱 Installable PWA ready + Google Auth: ${process.env.GOOGLE_CLIENT_ID ? 'ENABLED' : 'ready (set GOOGLE_CLIENT_ID in .env)'}`);
+        console.log(`  📦 Android APK file: ${fs.existsSync(APK_PATH) ? 'AVAILABLE (/downloads/never-break.apk)' : 'build guide ready (scripts/build-apk.md)'}\n`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to initialize database:', err);
+      process.exit(1);
+    });
 }

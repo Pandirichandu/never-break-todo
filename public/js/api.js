@@ -51,7 +51,7 @@ async function request(path, options = {}) {
   if (!res.ok) {
     let msg = data?.error || `Request failed (${res.status})`;
     if (res.status === 404 && !data?.error && path.startsWith('/api/')) {
-      msg = 'Backend API not found (404). Deploy this app as a Node.js / Docker Web Service (Render, Railway, Fly.io) — not as a static site (Vercel static / GitHub Pages).';
+      msg = 'API endpoint not found (404). Please redeploy the latest version on Vercel/Render/Railway.';
     }
     throw new ApiError(res.status, msg, data?.code);
   }

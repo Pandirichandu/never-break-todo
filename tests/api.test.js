@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { resetDbForTests, getDb } from '../server/db.js';
+import { resetDbForTests, getDb, toPostgresSql } from '../server/db.js';
 import { createAppServer } from '../server/index.js';
 import { addDays, getTodayInTimezone } from '../server/streaks.js';
 
@@ -32,7 +32,10 @@ before(async () => {
   process.env.DISABLE_RATE_LIMIT = '1';
   process.env.NODE_ENV = 'test';
   delete process.env.GOOGLE_CLIENT_ID;
-  resetDbForTests(':memory:');
+  delete process.env.DATABASE_URL;
+  delete process.env.POSTGRES_URL;
+  delete process.env.VERCEL;
+  await resetDbForTests(':memory:');
   server = createAppServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
@@ -373,15 +376,15 @@ describe('Never Break API & Security Suite', () => {
     assert.equal(listAfter.data.tasks[1].id, habitId);
 
     // Reject freezing an already-won day (today) even if tokens exist
-    const dbRef = getDb();
-    dbRef.prepare('UPDATE users SET freeze_tokens = 2 WHERE id = ?').run(raviId);
+    const dbRef = await getDb();
+    await dbRef.run('UPDATE users SET freeze_tokens = 2 WHERE id = ?', [raviId]);
     const freezeWon = await apiReq('/api/analytics/freeze', {
       method: 'POST',
       cookie: raviCookie,
       body: { date: addDays(today, -2) },
     });
     assert.equal(freezeWon.status, 400);
-    assert.equal(dbRef.prepare('SELECT freeze_tokens FROM users WHERE id = ?').get(raviId).freeze_tokens, 2);
+    assert.equal((await dbRef.get('SELECT freeze_tokens FROM users WHERE id = ?', [raviId])).freeze_tokens, 2);
 
     // Reject freezing a rest day (0 tasks scheduled) on Chandu (created today)
     const freezeEmpty = await apiReq('/api/analytics/freeze', {
@@ -390,7 +393,7 @@ describe('Never Break API & Security Suite', () => {
       body: { date: addDays(today, -1) },
     });
     assert.equal(freezeEmpty.status, 400);
-    assert.equal(dbRef.prepare('SELECT freeze_tokens FROM users WHERE id = ?').get(chanduId).freeze_tokens, 1);
+    assert.equal((await dbRef.get('SELECT freeze_tokens FROM users WHERE id = ?', [chanduId])).freeze_tokens, 1);
 
     // Save & read daily reflection note
     const note = await apiReq('/api/notes', {
@@ -499,7 +502,12 @@ describe('Never Break API & Security Suite', () => {
     assert.equal(delOk.status, 200);
 
     // Verify user rows cascaded cleanly
-    const db = getDb();
-    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM tasks WHERE user_id = ?').get(raviId).c, 0);
+    const db = await getDb();
+    assert.equal((await db.get('SELECT COUNT(*) AS c FROM tasks WHERE user_id = ?', [raviId])).c, 0);
+  });
+
+  it('rewrites SQLite placeholders safely for PostgreSQL', () => {
+    const out = toPostgresSql("SELECT * FROM users WHERE username = ? AND motto != 'why?' AND id = ?");
+    assert.equal(out, "SELECT * FROM users WHERE username = $1 AND motto != 'why?' AND id = $2");
   });
 });

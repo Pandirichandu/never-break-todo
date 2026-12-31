@@ -47,21 +47,21 @@ npm test
 
 Open **http://localhost:3000**.
 
-## Deployment (Important — Full-Stack App, Not Static!)
+## Deployment (Vercel, Railway, Render, Docker)
 
-> **Why did you see `Request failed (404)`?**  
-> Hosts like **GitHub Pages**, **Netlify Static**, or **Vercel Static** only serve `public/index.html` and do **not** run the Node.js `/api/*` backend.
+Never Break automatically uses:
+- **PostgreSQL (`pg`)** when `DATABASE_URL` / `POSTGRES_URL` is set (**Vercel + Neon / Supabase / Railway Postgres**).
+- **SQLite (`node:sqlite`)** when running locally with no `DATABASE_URL` (zero setup!).
 
-Deploy this repo as a **Web Service (Docker / Node 24)** so login, SQLite database, streaks, and friends leaderboard all work:
+### Deploy on Vercel (Recommended — Free & Always Fast!)
+1. Push/connect `Pandirichandu/never-break-todo` in [vercel.com](https://vercel.com) (`vercel.json` + `api/index.js` are already included!).
+2. In **Vercel Project → Storage → Create Database**, connect **Neon Postgres** or **Supabase** (this automatically adds `DATABASE_URL` / `POSTGRES_URL` to your project!).
+3. Click **Redeploy** — database tables are created automatically on the first request!
 
-- **Render (Free tier — Recommended):**  
-  1. Go to [render.com](https://render.com) → **New → Web Service** (or **Blueprint** — `render.yaml` is included!).  
-  2. Connect `Pandirichandu/never-break-todo`.  
-  3. Runtime: **Docker** (uses `Dockerfile` with `node:24-alpine`).  
-  4. Health check: `/api/health`. Deploy!  
-  *(Note: Render's free tier resets container disk on redeploy — attach a Persistent Disk at `/app/data` on a paid plan for permanent cloud SQLite backups, or export JSON from Settings.)*
-- **Railway:** Connect the GitHub repo — `railway.json` + `Dockerfile` are detected automatically. Attach a Volume at `/app/data` for persistent SQLite storage.
-- **Any VPS / Docker:**
+### Deploy on Render / Railway / Docker
+- **Render:** New → **Web Service** → Runtime: **Docker** (`Dockerfile` + `render.yaml` included).
+- **Railway:** Connect repo (`railway.json` + `Dockerfile` included) and attach a Volume at `/app/data`.
+- **Docker:**
   ```bash
   docker build -t never-break .
   docker run -d -p 3000:3000 -v never-break-data:/app/data --name never-break never-break

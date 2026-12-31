@@ -27,31 +27,32 @@ function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export function createSession(userId, userAgent = '') {
-  const db = getDb();
+export async function createSession(userId, userAgent = '') {
+  const db = await getDb();
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = hashToken(rawToken);
   const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 86400_000).toISOString();
 
-  db.prepare(
-    'INSERT INTO sessions (user_id, token_hash, user_agent, expires_at) VALUES (?, ?, ?, ?)'
-  ).run(userId, tokenHash, String(userAgent || '').slice(0, 240), expiresAt);
+  await db.run(
+    'INSERT INTO sessions (user_id, token_hash, user_agent, expires_at) VALUES (?, ?, ?, ?)',
+    [userId, tokenHash, String(userAgent || '').slice(0, 240), expiresAt]
+  );
 
   // Lazy cleanup of expired sessions
-  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(new Date().toISOString());
+  await db.run('DELETE FROM sessions WHERE expires_at <= ?', [new Date().toISOString()]);
 
   return { token: rawToken, expiresAt };
 }
 
-export function deleteSession(rawToken) {
+export async function deleteSession(rawToken) {
   if (!rawToken) return;
-  const db = getDb();
-  db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(rawToken));
+  const db = await getDb();
+  await db.run('DELETE FROM sessions WHERE token_hash = ?', [hashToken(rawToken)]);
 }
 
-export function deleteAllUserSessions(userId) {
-  const db = getDb();
-  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+export async function deleteAllUserSessions(userId) {
+  const db = await getDb();
+  await db.run('DELETE FROM sessions WHERE user_id = ?', [userId]);
 }
 
 export function parseCookies(header) {
@@ -81,23 +82,30 @@ export function extractToken(req) {
   return cookies[SESSION_COOKIE_NAME] || null;
 }
 
-export function getAuthUser(req) {
+export async function getAuthUser(req) {
   const token = extractToken(req);
   if (!token) return null;
-  const db = getDb();
-  const row = db.prepare(`
-    SELECT u.*, s.expires_at AS session_expires_at
-    FROM sessions s
-    JOIN users u ON u.id = s.user_id
-    WHERE s.token_hash = ?
-  `).get(hashToken(token));
+  const db = await getDb();
+  const row = await db.get(
+    `SELECT u.*, s.expires_at AS session_expires_at
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ?`,
+    [hashToken(token)]
+  );
 
   if (!row) return null;
   if (new Date(row.session_expires_at).getTime() <= Date.now()) {
-    deleteSession(token);
+    await deleteSession(token);
     return null;
   }
-  return row;
+  return {
+    ...row,
+    id: Number(row.id),
+    freeze_tokens: Number(row.freeze_tokens),
+    freeze_earned_milestones: Number(row.freeze_earned_milestones),
+    streak_threshold: Number(row.streak_threshold),
+  };
 }
 
 export function buildSessionCookie(token, req, maxAgeSec = SESSION_TTL_DAYS * 86400) {
@@ -105,6 +113,7 @@ export function buildSessionCookie(token, req, maxAgeSec = SESSION_TTL_DAYS * 86
   const isSecure =
     process.env.COOKIE_SECURE === 'true' ||
     forwardedProto === 'https' ||
+    Boolean(process.env.VERCEL) ||
     (process.env.NODE_ENV === 'production' && process.env.COOKIE_SECURE !== 'false');
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
@@ -122,6 +131,7 @@ export function buildClearSessionCookie(req) {
   const isSecure =
     process.env.COOKIE_SECURE === 'true' ||
     forwardedProto === 'https' ||
+    Boolean(process.env.VERCEL) ||
     (process.env.NODE_ENV === 'production' && process.env.COOKIE_SECURE !== 'false');
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
@@ -197,7 +207,7 @@ export function validateUsername(username) {
 }
 
 export function validateEmail(email) {
-  if (!email) return null; // optional on username signup
+  if (!email) return null;
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return 'Please enter a valid email address.';
   }

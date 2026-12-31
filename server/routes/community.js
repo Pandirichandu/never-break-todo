@@ -4,48 +4,54 @@ import { HttpError, sendJson } from '../http.js';
 
 export async function handleCommunityRoutes(req, res, pathname, user) {
   if (!user) throw new HttpError(401, 'Please log in to continue.');
-  const db = getDb();
+  const db = await getDb();
   const viewerToday = getTodayInTimezone(user.timezone || 'Asia/Kolkata');
 
-  // GET /api/community/leaderboard — strictly aggregate streak stats only (never private task names or emails)
+  // GET /api/community/leaderboard — strictly aggregate streak stats only
   if (req.method === 'GET' && pathname === '/api/community/leaderboard') {
-    const publicUsers = db.prepare(`
-      SELECT id, username, display_name, avatar_emoji, avatar_color, motto, timezone, streak_threshold, created_at
-      FROM users
-      WHERE public_leaderboard = 1 OR id = ?
-      LIMIT 100
-    `).all(user.id);
+    const publicUsers = await db.all(
+      `SELECT id, username, display_name, avatar_emoji, avatar_color, motto, timezone, streak_threshold, created_at
+       FROM users
+       WHERE public_leaderboard = 1 OR id = ?
+       LIMIT 100`,
+      [user.id]
+    );
 
-    const cheeredRows = db.prepare(
-      'SELECT to_user_id FROM cheers WHERE from_user_id = ? AND cheer_date = ?'
-    ).all(user.id, viewerToday);
-    const cheeredSet = new Set(cheeredRows.map((c) => c.to_user_id));
+    const cheeredRows = await db.all(
+      'SELECT to_user_id FROM cheers WHERE from_user_id = ? AND cheer_date = ?',
+      [user.id, viewerToday]
+    );
+    const cheeredSet = new Set(cheeredRows.map((c) => Number(c.to_user_id)));
 
-    const cheerCounts = db.prepare(
-      'SELECT to_user_id, COUNT(*) AS cnt FROM cheers WHERE cheer_date = ? GROUP BY to_user_id'
-    ).all(viewerToday);
-    const cheerCountMap = new Map(cheerCounts.map((c) => [c.to_user_id, Number(c.cnt)]));
+    const cheerCounts = await db.all(
+      'SELECT to_user_id, COUNT(*) AS cnt FROM cheers WHERE cheer_date = ? GROUP BY to_user_id',
+      [viewerToday]
+    );
+    const cheerCountMap = new Map(cheerCounts.map((c) => [Number(c.to_user_id), Number(c.cnt)]));
 
-    const entries = publicUsers.map((u) => {
-      const snap = computeUserProgressSnapshot(db, u);
-      return {
-        userId: u.id,
-        username: u.username,
-        displayName: u.display_name,
-        avatarEmoji: u.avatar_emoji,
-        avatarColor: u.avatar_color,
-        motto: u.motto,
-        isMe: u.id === user.id,
-        currentStreak: snap.streaks.currentStreak,
-        longestStreak: snap.streaks.longestStreak,
-        todayPercent: snap.todayStat.percent ?? 0,
-        todayTotal: snap.todayStat.total,
-        todayDone: snap.todayStat.done,
-        weekWins: snap.weekWins,
-        cheersToday: cheerCountMap.get(u.id) || 0,
-        cheeredByMe: cheeredSet.has(u.id),
-      };
-    });
+    const entries = await Promise.all(
+      publicUsers.map(async (u) => {
+        const uid = Number(u.id);
+        const snap = await computeUserProgressSnapshot(db, { ...u, id: uid });
+        return {
+          userId: uid,
+          username: u.username,
+          displayName: u.display_name,
+          avatarEmoji: u.avatar_emoji,
+          avatarColor: u.avatar_color,
+          motto: u.motto,
+          isMe: uid === user.id,
+          currentStreak: snap.streaks.currentStreak,
+          longestStreak: snap.streaks.longestStreak,
+          todayPercent: snap.todayStat.percent ?? 0,
+          todayTotal: snap.todayStat.total,
+          todayDone: snap.todayStat.done,
+          weekWins: snap.weekWins,
+          cheersToday: cheerCountMap.get(uid) || 0,
+          cheeredByMe: cheeredSet.has(uid),
+        };
+      })
+    );
 
     entries.sort((a, b) =>
       b.currentStreak - a.currentStreak ||
@@ -67,27 +73,30 @@ export async function handleCommunityRoutes(req, res, pathname, user) {
   if (req.method === 'POST' && cheerMatch) {
     const targetId = Number(cheerMatch[1]);
     if (targetId === user.id) throw new HttpError(400, 'You can cheer your friends — keep pushing!');
-    const target = db.prepare('SELECT id FROM users WHERE id = ? AND public_leaderboard = 1').get(targetId);
+    const target = await db.get('SELECT id FROM users WHERE id = ? AND public_leaderboard = 1', [targetId]);
     if (!target) throw new HttpError(404, 'User not found.');
 
-    const existing = db.prepare(
-      'SELECT id FROM cheers WHERE from_user_id = ? AND to_user_id = ? AND cheer_date = ?'
-    ).get(user.id, targetId, viewerToday);
+    const existing = await db.get(
+      'SELECT id FROM cheers WHERE from_user_id = ? AND to_user_id = ? AND cheer_date = ?',
+      [user.id, targetId, viewerToday]
+    );
 
     let cheered;
     if (existing) {
-      db.prepare('DELETE FROM cheers WHERE id = ?').run(existing.id);
+      await db.run('DELETE FROM cheers WHERE id = ?', [existing.id]);
       cheered = false;
     } else {
-      db.prepare(
-        'INSERT INTO cheers (from_user_id, to_user_id, cheer_date) VALUES (?, ?, ?)'
-      ).run(user.id, targetId, viewerToday);
+      await db.run(
+        'INSERT INTO cheers (from_user_id, to_user_id, cheer_date) VALUES (?, ?, ?)',
+        [user.id, targetId, viewerToday]
+      );
       cheered = true;
     }
 
-    const cntRow = db.prepare(
-      'SELECT COUNT(*) AS cnt FROM cheers WHERE to_user_id = ? AND cheer_date = ?'
-    ).get(targetId, viewerToday);
+    const cntRow = await db.get(
+      'SELECT COUNT(*) AS cnt FROM cheers WHERE to_user_id = ? AND cheer_date = ?',
+      [targetId, viewerToday]
+    );
 
     return sendJson(res, 200, { cheered, cheersToday: Number(cntRow?.cnt || 0) });
   }
