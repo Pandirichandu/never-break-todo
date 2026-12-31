@@ -1,0 +1,12 @@
+.git
+.gitignore
+node_modules
+data
+.env
+*.db
+*.db-shm
+*.db-wal
+tests
+README.md
+android
+ios

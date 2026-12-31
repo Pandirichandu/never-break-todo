@@ -149,7 +149,7 @@ export async function handleAuthRoutes(req, res, pathname, user) {
       res,
       201,
       { user: sanitizeUser(created), token },
-      { 'Set-Cookie': buildSessionCookie(token) }
+      { 'Set-Cookie': buildSessionCookie(token, req) }
     );
   }
 
@@ -181,7 +181,7 @@ export async function handleAuthRoutes(req, res, pathname, user) {
       res,
       200,
       { user: sanitizeUser(found), token },
-      { 'Set-Cookie': buildSessionCookie(token) }
+      { 'Set-Cookie': buildSessionCookie(token, req) }
     );
   }
 
@@ -229,14 +229,14 @@ export async function handleAuthRoutes(req, res, pathname, user) {
       res,
       isNew ? 201 : 200,
       { user: sanitizeUser(found), token, isNew },
-      { 'Set-Cookie': buildSessionCookie(token) }
+      { 'Set-Cookie': buildSessionCookie(token, req) }
     );
   }
 
   if (req.method === 'POST' && pathname === '/api/auth/logout') {
     const token = extractToken(req);
     if (token) deleteSession(token);
-    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildClearSessionCookie() });
+    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildClearSessionCookie(req) });
   }
 
   if (req.method === 'GET' && pathname === '/api/auth/me') {
@@ -388,7 +388,7 @@ export async function handleAuthRoutes(req, res, pathname, user) {
       res,
       200,
       { ok: true, user: sanitizeUser(freshUser), token },
-      { 'Set-Cookie': buildSessionCookie(token) }
+      { 'Set-Cookie': buildSessionCookie(token, req) }
     );
   }
 
@@ -423,7 +423,7 @@ export async function handleAuthRoutes(req, res, pathname, user) {
       throw new HttpError(400, 'Please type DELETE to confirm account removal.');
     }
     db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
-    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildClearSessionCookie() });
+    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildClearSessionCookie(req) });
   }
 
   return false;

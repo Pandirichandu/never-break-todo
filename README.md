@@ -47,6 +47,26 @@ npm test
 
 Open **http://localhost:3000**.
 
+## Deployment (Important — Full-Stack App, Not Static!)
+
+> **Why did you see `Request failed (404)`?**  
+> Hosts like **GitHub Pages**, **Netlify Static**, or **Vercel Static** only serve `public/index.html` and do **not** run the Node.js `/api/*` backend.
+
+Deploy this repo as a **Web Service (Docker / Node 24)** so login, SQLite database, streaks, and friends leaderboard all work:
+
+- **Render (Free tier — Recommended):**  
+  1. Go to [render.com](https://render.com) → **New → Web Service** (or **Blueprint** — `render.yaml` is included!).  
+  2. Connect `Pandirichandu/never-break-todo`.  
+  3. Runtime: **Docker** (uses `Dockerfile` with `node:24-alpine`).  
+  4. Health check: `/api/health`. Deploy!  
+  *(Note: Render's free tier resets container disk on redeploy — attach a Persistent Disk at `/app/data` on a paid plan for permanent cloud SQLite backups, or export JSON from Settings.)*
+- **Railway:** Connect the GitHub repo — `railway.json` + `Dockerfile` are detected automatically. Attach a Volume at `/app/data` for persistent SQLite storage.
+- **Any VPS / Docker:**
+  ```bash
+  docker build -t never-break .
+  docker run -d -p 3000:3000 -v never-break-data:/app/data --name never-break never-break
+  ```
+
 ## Environment Variables (`.env`)
 
 | Variable | Default | Purpose |

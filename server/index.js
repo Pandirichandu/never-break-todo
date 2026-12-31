@@ -116,7 +116,8 @@ export function createAppServer() {
       }
 
       const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-      const pathname = urlObj.pathname;
+      const rawPathname = urlObj.pathname;
+      const pathname = rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '') : rawPathname;
 
       if (pathname === '/api/health' && req.method === 'GET') {
         return sendJson(res, 200, { ok: true, app: 'Never Break', time: new Date().toISOString() });
@@ -153,6 +154,7 @@ export function createAppServer() {
           if (handled !== false) return;
         }
 
+        console.warn(`[API 404] ${req.method} ${pathname}`);
         return sendJson(res, 404, { error: 'API endpoint not found.' });
       }
 

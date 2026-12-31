@@ -57,6 +57,11 @@ describe('Never Break API & Security Suite', () => {
     assert.equal(health.status, 200);
     assert.equal(health.data.ok, true);
 
+    // Trailing slash normalized cleanly (no proxy 404s)
+    const healthSlash = await apiReq('/api/health/');
+    assert.equal(healthSlash.status, 200);
+    assert.equal(healthSlash.data.ok, true);
+
     const cfg = await apiReq('/api/config');
     assert.equal(cfg.status, 200);
     assert.equal(cfg.data.googleEnabled, false);
@@ -124,6 +129,19 @@ describe('Never Break API & Security Suite', () => {
     const rawSetCookie = ok.res.headers.getSetCookie()[0] || '';
     assert.match(rawSetCookie, /HttpOnly/i);
     assert.match(rawSetCookie, /SameSite=Lax/i);
+
+    // Verify X-Forwarded-Proto: https sets Secure cookie for Render/Railway proxies
+    const httpsRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'https',
+      },
+      body: JSON.stringify({ identifier: 'chandu', password: 'StrongPassword!1' }),
+    });
+    assert.equal(httpsRes.status, 200);
+    const httpsCookie = httpsRes.headers.getSetCookie()[0] || '';
+    assert.match(httpsCookie, /Secure/i);
 
     chanduCookie = ok.cookie;
     chanduToken = ok.data.token;

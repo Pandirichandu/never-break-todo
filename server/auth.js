@@ -100,9 +100,11 @@ export function getAuthUser(req) {
   return row;
 }
 
-export function buildSessionCookie(token, maxAgeSec = SESSION_TTL_DAYS * 86400) {
+export function buildSessionCookie(token, req, maxAgeSec = SESSION_TTL_DAYS * 86400) {
+  const forwardedProto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim();
   const isSecure =
     process.env.COOKIE_SECURE === 'true' ||
+    forwardedProto === 'https' ||
     (process.env.NODE_ENV === 'production' && process.env.COOKIE_SECURE !== 'false');
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
@@ -115,9 +117,11 @@ export function buildSessionCookie(token, maxAgeSec = SESSION_TTL_DAYS * 86400) 
   return parts.join('; ');
 }
 
-export function buildClearSessionCookie() {
+export function buildClearSessionCookie(req) {
+  const forwardedProto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim();
   const isSecure =
     process.env.COOKIE_SECURE === 'true' ||
+    forwardedProto === 'https' ||
     (process.env.NODE_ENV === 'production' && process.env.COOKIE_SECURE !== 'false');
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
