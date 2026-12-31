@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getDb, sanitizeUser } from './db.js';
+import { readAuth, writeAuth, sanitizeUser } from './store.js';
 
 export const SESSION_COOKIE_NAME = 'nb_session';
 const SESSION_TTL_DAYS = 30;
@@ -23,36 +23,37 @@ export function verifyPassword(password, storedHash) {
   return crypto.timingSafeEqual(keyBuf, derivedBuf);
 }
 
-function hashToken(token) {
+export function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export async function createSession(userId, userAgent = '') {
-  const db = await getDb();
+export async function createSession(userId, userAgent = '', authDoc = null) {
+  const auth = authDoc || await readAuth();
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = hashToken(rawToken);
+  const nowIso = new Date().toISOString();
   const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 86400_000).toISOString();
 
-  await db.run(
-    'INSERT INTO sessions (user_id, token_hash, user_agent, expires_at) VALUES (?, ?, ?, ?)',
-    [userId, tokenHash, String(userAgent || '').slice(0, 240), expiresAt]
-  );
+  auth.sessions = (auth.sessions || []).filter((s) => s.expires_at > nowIso);
+  auth.sessions.push({
+    user_id: Number(userId),
+    token_hash: tokenHash,
+    user_agent: String(userAgent || '').slice(0, 240),
+    expires_at: expiresAt,
+    created_at: nowIso,
+  });
 
-  // Lazy cleanup of expired sessions
-  await db.run('DELETE FROM sessions WHERE expires_at <= ?', [new Date().toISOString()]);
-
+  await writeAuth(auth);
   return { token: rawToken, expiresAt };
 }
 
 export async function deleteSession(rawToken) {
   if (!rawToken) return;
-  const db = await getDb();
-  await db.run('DELETE FROM sessions WHERE token_hash = ?', [hashToken(rawToken)]);
-}
-
-export async function deleteAllUserSessions(userId) {
-  const db = await getDb();
-  await db.run('DELETE FROM sessions WHERE user_id = ?', [userId]);
+  const auth = await readAuth();
+  const target = hashToken(rawToken);
+  const before = auth.sessions.length;
+  auth.sessions = auth.sessions.filter((s) => s.token_hash !== target);
+  if (auth.sessions.length !== before) await writeAuth(auth);
 }
 
 export function parseCookies(header) {
@@ -63,11 +64,7 @@ export function parseCookies(header) {
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    try {
-      out[k] = decodeURIComponent(v);
-    } catch {
-      out[k] = v;
-    }
+    try { out[k] = decodeURIComponent(v); } catch { out[k] = v; }
   }
   return out;
 }
@@ -85,27 +82,17 @@ export function extractToken(req) {
 export async function getAuthUser(req) {
   const token = extractToken(req);
   if (!token) return null;
-  const db = await getDb();
-  const row = await db.get(
-    `SELECT u.*, s.expires_at AS session_expires_at
-     FROM sessions s
-     JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = ?`,
-    [hashToken(token)]
-  );
-
-  if (!row) return null;
-  if (new Date(row.session_expires_at).getTime() <= Date.now()) {
-    await deleteSession(token);
+  const auth = await readAuth();
+  const th = hashToken(token);
+  const session = (auth.sessions || []).find((s) => s.token_hash === th);
+  if (!session) return null;
+  if (new Date(session.expires_at).getTime() <= Date.now()) {
+    auth.sessions = auth.sessions.filter((s) => s.token_hash !== th);
+    await writeAuth(auth);
     return null;
   }
-  return {
-    ...row,
-    id: Number(row.id),
-    freeze_tokens: Number(row.freeze_tokens),
-    freeze_earned_milestones: Number(row.freeze_earned_milestones),
-    streak_threshold: Number(row.streak_threshold),
-  };
+  const user = (auth.users || []).find((u) => Number(u.id) === Number(session.user_id));
+  return user || null;
 }
 
 export function buildSessionCookie(token, req, maxAgeSec = SESSION_TTL_DAYS * 86400) {
@@ -157,7 +144,6 @@ export async function verifyGoogleIdToken(idToken) {
     err.status = 400;
     throw err;
   }
-
   const url = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`;
   const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
   if (!res.ok) {
@@ -176,8 +162,7 @@ export async function verifyGoogleIdToken(idToken) {
     err.status = 401;
     throw err;
   }
-  const exp = Number(payload.exp || 0);
-  if (exp * 1000 <= Date.now()) {
+  if (Number(payload.exp || 0) * 1000 <= Date.now()) {
     const err = new Error('Google token has expired.');
     err.status = 401;
     throw err;
@@ -190,10 +175,7 @@ export async function verifyGoogleIdToken(idToken) {
 }
 
 export function normalizeUsername(raw) {
-  return String(raw || '')
-    .trim()
-    .toLowerCase()
-    .replace(/^@+/, '');
+  return String(raw || '').trim().toLowerCase().replace(/^@+/, '');
 }
 
 export function validateUsername(username) {

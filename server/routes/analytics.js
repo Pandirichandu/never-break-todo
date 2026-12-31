@@ -1,4 +1,4 @@
-import { getDb } from '../db.js';
+import { readAuth, readUserData, writeAuth, writeUserData } from '../store.js';
 import {
   addDays,
   buildDailyStats,
@@ -13,33 +13,28 @@ import { HttpError, readJsonBody, sendJson } from '../http.js';
 
 export async function handleAnalyticsRoutes(req, res, pathname, searchParams, user) {
   if (!user) throw new HttpError(401, 'Please log in to continue.');
-  const db = await getDb();
 
   if (req.method === 'GET' && pathname === '/api/analytics/overview') {
-    const snap = await computeUserProgressSnapshot(db, user);
+    const userData = await readUserData(user.id);
+    const snap = computeUserProgressSnapshot(userData, user);
 
-    // Award streak freeze tokens automatically for every new 7-day streak milestone (max 3 held)
     const milestonesEarned = Math.floor(snap.streaks.longestStreak / 7);
-    let freezeTokens = Number(user.freeze_tokens);
-    if (milestonesEarned > Number(user.freeze_earned_milestones)) {
-      const gained = milestonesEarned - Number(user.freeze_earned_milestones);
+    let freezeTokens = Number(user.freeze_tokens ?? 1);
+    if (milestonesEarned > Number(user.freeze_earned_milestones ?? 0)) {
+      const gained = milestonesEarned - Number(user.freeze_earned_milestones ?? 0);
       freezeTokens = Math.min(3, freezeTokens + gained);
-      await db.run(
-        'UPDATE users SET freeze_tokens = ?, freeze_earned_milestones = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-        [freezeTokens, milestonesEarned, user.id]
-      );
+      const auth = await readAuth();
+      const target = auth.users.find((u) => Number(u.id) === Number(user.id));
+      if (target) {
+        target.freeze_tokens = freezeTokens;
+        target.freeze_earned_milestones = milestonesEarned;
+        target.updated_at = new Date().toISOString();
+        await writeAuth(auth);
+      }
     }
 
     const heatStart = addDays(snap.today, -181);
-    const heatmap = buildDailyStats(
-      snap.tasks,
-      snap.completedByDate,
-      snap.freezeSet,
-      heatStart,
-      snap.today,
-      snap.threshold
-    );
-
+    const heatmap = buildDailyStats(snap.tasks, snap.completedByDate, snap.freezeSet, heatStart, snap.today, snap.threshold);
     const last7 = heatmap.slice(-7);
     const last30 = heatmap.slice(-30);
     const active30 = last30.filter((d) => d.total > 0);
@@ -56,15 +51,12 @@ export async function handleAnalyticsRoutes(req, res, pathname, searchParams, us
         if (!catMap.has(t.category)) catMap.set(t.category, { category: t.category, total: 0, done: 0 });
         const entry = catMap.get(t.category);
         entry.total++;
-        if (doneSet.has(t.id)) entry.done++;
+        if (doneSet.has(Number(t.id))) entry.done++;
       }
     }
     const categories = [...catMap.values()]
       .map((c) => ({ ...c, percent: c.total ? Math.round((c.done / c.total) * 100) : 0 }))
       .sort((a, b) => b.total - a.total);
-
-    const checkin = getCheckinStatus(user);
-    const badges = computeBadges(snap.streaks, snap.dailyStats, snap.freezeSet.size);
 
     const yesterday = addDays(snap.today, -1);
     const canFreezeYesterday = Boolean(
@@ -85,19 +77,19 @@ export async function handleAnalyticsRoutes(req, res, pathname, searchParams, us
       freezeTokens,
       canFreezeYesterday,
       yesterdayDate: yesterday,
-      checkin,
+      checkin: getCheckinStatus(user),
       last7,
       last30,
       heatmap,
       categories,
-      badges,
+      badges: computeBadges(snap.streaks, snap.dailyStats, snap.freezeSet.size),
     });
   }
 
-  // POST /api/analytics/freeze — use 1 Streak Freeze atomically
   if (req.method === 'POST' && pathname === '/api/analytics/freeze') {
     const body = await readJsonBody(req);
-    const snap = await computeUserProgressSnapshot(db, user);
+    const userData = await readUserData(user.id);
+    const snap = computeUserProgressSnapshot(userData, user);
     const targetDate = body.date || addDays(snap.today, -1);
     if (!isValidDateStr(targetDate)) throw new HttpError(400, 'Invalid date.');
 
@@ -116,55 +108,46 @@ export async function handleAnalyticsRoutes(req, res, pathname, searchParams, us
       throw new HttpError(400, 'That day is already won — save your Streak Freeze for an emergency!');
     }
 
-    const remainingTokens = await db.transaction(async (tx) => {
-      const dec = await tx.run(
-        'UPDATE users SET freeze_tokens = freeze_tokens - 1, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND freeze_tokens > 0',
-        [user.id]
-      );
-      if (!dec.changes) {
-        throw new HttpError(400, 'No Streak Freeze tokens remaining. Earn +1 every 7-day streak!');
-      }
-      await tx.run('INSERT INTO streak_freezes (user_id, freeze_date) VALUES (?, ?)', [user.id, targetDate]);
-      const row = await tx.get('SELECT freeze_tokens FROM users WHERE id = ?', [user.id]);
-      return Number(row ? row.freeze_tokens : 0);
-    });
+    const auth = await readAuth();
+    const target = auth.users.find((u) => Number(u.id) === Number(user.id));
+    if (!target || Number(target.freeze_tokens) <= 0) {
+      throw new HttpError(400, 'No Streak Freeze tokens remaining. Earn +1 every 7-day streak!');
+    }
 
-    const updated = await computeUserProgressSnapshot(db, user);
+    target.freeze_tokens = Number(target.freeze_tokens) - 1;
+    target.updated_at = new Date().toISOString();
+    userData.freezes.push(targetDate);
+
+    await writeAuth(auth);
+    await writeUserData(user.id, userData);
+
+    const updated = computeUserProgressSnapshot(userData, target);
     return sendJson(res, 200, {
       ok: true,
       freezeDate: targetDate,
-      freezeTokens: remainingTokens,
+      freezeTokens: target.freeze_tokens,
       streaks: updated.streaks,
     });
   }
 
-  // GET /api/analytics/day?date=YYYY-MM-DD
   if (req.method === 'GET' && pathname === '/api/analytics/day') {
     const rawDate = searchParams.get('date');
     if (!isValidDateStr(rawDate)) throw new HttpError(400, 'Valid date parameter required.');
-    const tasks = await db.all(
-      'SELECT * FROM tasks WHERE user_id = ? AND is_archived = 0 ORDER BY sort_order ASC, id ASC',
-      [user.id]
-    );
+    const userData = await readUserData(user.id);
     const dow = getDayOfWeek(rawDate);
-    const scheduled = tasks.filter((t) => isTaskScheduledOnDate(t, rawDate, dow));
-    const logs = await db.all(
-      'SELECT task_id FROM task_logs WHERE user_id = ? AND log_date = ? AND completed = 1',
-      [user.id, rawDate]
+    const scheduled = (userData.tasks || [])
+      .filter((t) => !t.is_archived && isTaskScheduledOnDate(t, rawDate, dow))
+      .sort((a, b) => Number(a.sort_order) - Number(b.sort_order) || Number(a.id) - Number(b.id));
+
+    const doneSet = new Set(
+      (userData.logs || []).filter((l) => l.completed && l.log_date === rawDate).map((l) => Number(l.task_id))
     );
-    const doneSet = new Set(logs.map((l) => Number(l.task_id)));
-    const frozenRow = await db.get(
-      'SELECT id FROM streak_freezes WHERE user_id = ? AND freeze_date = ?',
-      [user.id, rawDate]
-    );
-    const note = await db.get(
-      'SELECT content, mood FROM daily_notes WHERE user_id = ? AND note_date = ?',
-      [user.id, rawDate]
-    );
+    const frozen = (userData.freezes || []).includes(rawDate);
+    const note = (userData.notes || []).find((n) => n.note_date === rawDate);
 
     return sendJson(res, 200, {
       date: rawDate,
-      frozen: Boolean(frozenRow),
+      frozen,
       tasks: scheduled.map((t) => ({
         id: Number(t.id),
         title: t.title,

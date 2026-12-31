@@ -200,17 +200,14 @@ export function computeTaskStreak(task, completedByDate, freezeSet, todayStr) {
   return { current, longest };
 }
 
-export async function computeUserProgressSnapshot(db, user, todayOverride) {
+export function computeUserProgressSnapshot(userData, user, todayOverride) {
   const today = todayOverride || getTodayInTimezone(user.timezone || 'Asia/Kolkata');
   const threshold = Number(user.streak_threshold || 80);
 
-  const rawTasks = await db.all(
-    'SELECT * FROM tasks WHERE user_id = ? AND is_archived = 0 ORDER BY sort_order ASC, id ASC',
-    [user.id]
-  );
-  const tasks = rawTasks.map((t) => ({ ...t, id: Number(t.id), user_id: Number(t.user_id), sort_order: Number(t.sort_order) }));
+  const tasks = (userData?.tasks || [])
+    .filter((t) => !t.is_archived)
+    .sort((a, b) => Number(a.sort_order) - Number(b.sort_order) || Number(a.id) - Number(b.id));
 
-  // Determine earliest relevant date (up to 365 days back)
   const minWindow = addDays(today, -364);
   let startDate = today;
   for (const t of tasks) {
@@ -219,22 +216,16 @@ export async function computeUserProgressSnapshot(db, user, todayOverride) {
   }
   if (startDate < minWindow) startDate = minWindow;
 
-  const logs = await db.all(
-    'SELECT task_id, log_date FROM task_logs WHERE user_id = ? AND completed = 1 AND log_date >= ? AND log_date <= ?',
-    [user.id, startDate, today]
-  );
-
   const completedByDate = new Map();
-  for (const row of logs) {
+  for (const row of userData?.logs || []) {
+    if (!row.completed || row.log_date < startDate || row.log_date > today) continue;
     if (!completedByDate.has(row.log_date)) completedByDate.set(row.log_date, new Set());
     completedByDate.get(row.log_date).add(Number(row.task_id));
   }
 
-  const freezes = await db.all(
-    'SELECT freeze_date FROM streak_freezes WHERE user_id = ? AND freeze_date >= ?',
-    [user.id, startDate]
+  const freezeSet = new Set(
+    (userData?.freezes || []).filter((d) => d >= startDate)
   );
-  const freezeSet = new Set(freezes.map((f) => f.freeze_date));
 
   const dailyStats = buildDailyStats(tasks, completedByDate, freezeSet, startDate, today, threshold);
   const streaks = computeGlobalStreaks(dailyStats, today);

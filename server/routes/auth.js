@@ -1,9 +1,18 @@
-import { getDb, parseUserLanguages, sanitizeUser } from '../db.js';
+import {
+  deleteUserData,
+  parseUserLanguages,
+  readAuth,
+  readSocial,
+  readUserData,
+  sanitizeUser,
+  writeAuth,
+  writeSocial,
+  writeUserData,
+} from '../store.js';
 import {
   buildClearSessionCookie,
   buildSessionCookie,
   createSession,
-  deleteAllUserSessions,
   deleteSession,
   extractToken,
   hashPassword,
@@ -19,19 +28,10 @@ import { HttpError, readJsonBody, sendJson } from '../http.js';
 const AVATAR_COLORS = ['#10b981', '#38bdf8', '#f59e0b', '#8b5cf6', '#f43f5e', '#14b8a6'];
 const AVATAR_EMOJIS = ['🔥', '⚡', '🚀', '🎯', '🌟', '🦁', '🛡️', '💎'];
 const VALID_TIMEZONES = new Set([
-  'Asia/Kolkata',
-  'UTC',
-  'Asia/Dubai',
-  'Asia/Singapore',
-  'Europe/London',
-  'Europe/Berlin',
-  'America/New_York',
-  'America/Chicago',
-  'America/Los_Angeles',
-  'Australia/Sydney',
+  'Asia/Kolkata', 'UTC', 'Asia/Dubai', 'Asia/Singapore', 'Europe/London',
+  'Europe/Berlin', 'America/New_York', 'America/Chicago', 'America/Los_Angeles', 'Australia/Sydney',
 ]);
 
-// Simple in-memory sliding window limiter for auth endpoints
 const attempts = new Map();
 function checkRateLimit(req, bucket, limit = 40, windowMs = 60_000) {
   if (process.env.DISABLE_RATE_LIMIT === '1') return;
@@ -39,52 +39,41 @@ function checkRateLimit(req, bucket, limit = 40, windowMs = 60_000) {
   const key = `${bucket}:${ip}`;
   const now = Date.now();
   const list = (attempts.get(key) || []).filter((t) => now - t < windowMs);
-  if (list.length >= limit) {
-    throw new HttpError(429, 'Too many attempts. Please wait a minute and try again.');
-  }
+  if (list.length >= limit) throw new HttpError(429, 'Too many attempts. Please wait a minute and try again.');
   list.push(now);
   attempts.set(key, list);
 }
 
-async function seedStarterHabits(db, userId, createdDate) {
+function buildStarterUserData(createdDate) {
   const starters = [
-    {
-      title: 'Drink 500ml water & 10m stretch',
-      description: 'Kickstart your morning with energy.',
-      category: 'health',
-      priority: 'high',
-      reminder_time: '07:00',
-    },
-    {
-      title: 'Deep focus session (45 mins)',
-      description: 'One distraction-free block on your top priority.',
-      category: 'work',
-      priority: 'high',
-      reminder_time: '10:00',
-    },
-    {
-      title: 'Learn something new (20 mins)',
-      description: 'Read, code, or practice a skill.',
-      category: 'learning',
-      priority: 'medium',
-      reminder_time: '18:00',
-    },
-    {
-      title: 'Night check-in & plan tomorrow',
-      description: 'Review today before sleeping and set tomorrow’s focus.',
-      category: 'mind',
-      priority: 'medium',
-      reminder_time: '20:45',
-    },
+    { title: 'Drink 500ml water & 10m stretch', description: 'Kickstart your morning with energy.', category: 'health', priority: 'high', reminder_time: '07:00' },
+    { title: 'Deep focus session (45 mins)', description: 'One distraction-free block on your top priority.', category: 'work', priority: 'high', reminder_time: '10:00' },
+    { title: 'Learn something new (20 mins)', description: 'Read, code, or practice a skill.', category: 'learning', priority: 'medium', reminder_time: '18:00' },
+    { title: 'Night check-in & plan tomorrow', description: 'Review today before sleeping and set tomorrow’s focus.', category: 'mind', priority: 'medium', reminder_time: '20:45' },
   ];
-  for (let idx = 0; idx < starters.length; idx++) {
-    const s = starters[idx];
-    await db.run(
-      `INSERT INTO tasks (user_id, title, description, category, priority, task_type, target_date, schedule_days, reminder_time, sort_order, created_date)
-       VALUES (?, ?, ?, ?, ?, 'habit', NULL, '[0,1,2,3,4,5,6]', ?, ?, ?)`,
-      [userId, s.title, s.description, s.category, s.priority, s.reminder_time, idx, createdDate]
-    );
-  }
+  const now = new Date().toISOString();
+  return {
+    nextTaskId: starters.length + 1,
+    tasks: starters.map((s, idx) => ({
+      id: idx + 1,
+      title: s.title,
+      description: s.description,
+      category: s.category,
+      priority: s.priority,
+      task_type: 'habit',
+      target_date: null,
+      schedule_days: [0, 1, 2, 3, 4, 5, 6],
+      reminder_time: s.reminder_time,
+      sort_order: idx,
+      is_archived: 0,
+      created_date: createdDate,
+      created_at: now,
+      updated_at: now,
+    })),
+    logs: [],
+    notes: [],
+    freezes: [],
+  };
 }
 
 function isValidTimeHHMM(val) {
@@ -100,12 +89,10 @@ export async function handleAuthRoutes(req, res, pathname, user) {
   if (req.method === 'POST' && pathname === '/api/auth/logout') {
     const token = extractToken(req);
     if (token) {
-      try { await deleteSession(token); } catch { /* ignore if DB unavailable on logout */ }
+      try { await deleteSession(token); } catch { /* ignore */ }
     }
     return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildClearSessionCookie(req) });
   }
-
-  const db = await getDb();
 
   if (req.method === 'POST' && pathname === '/api/auth/signup') {
     checkRateLimit(req, 'signup');
@@ -132,35 +119,53 @@ export async function handleAuthRoutes(req, res, pathname, user) {
     const theme = ['dark', 'light', 'ocean'].includes(body.theme) ? body.theme : 'light';
     const textScale = body.textScale === 'large' ? 'large' : 'normal';
 
-    const existingUser = await db.get('SELECT id FROM users WHERE username = ?', [username]);
-    if (existingUser) throw new HttpError(409, 'That username is already taken. Try another one.');
-
-    if (email) {
-      const existingEmail = await db.get('SELECT id FROM users WHERE email = ?', [email]);
-      if (existingEmail) throw new HttpError(409, 'An account with this email already exists. Please log in.');
+    const auth = await readAuth();
+    if (auth.users.some((u) => u.username === username)) {
+      throw new HttpError(409, 'That username is already taken. Try another one.');
+    }
+    if (email && auth.users.some((u) => u.email === email)) {
+      throw new HttpError(409, 'An account with this email already exists. Please log in.');
     }
 
-    const passwordHash = hashPassword(password);
-    const avatarEmoji = AVATAR_EMOJIS[Math.floor(Math.random() * AVATAR_EMOJIS.length)];
-    const avatarColor = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
-
-    const newUserId = await db.insert(
-      `INSERT INTO users (username, email, password_hash, display_name, avatar_emoji, avatar_color, timezone, checkin_time, morning_time, theme, languages, text_scale)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [username, email, passwordHash, displayName, avatarEmoji, avatarColor, timezone, checkinTime, morningTime, theme, JSON.stringify(languages), textScale]
-    );
+    const now = new Date().toISOString();
+    const newUser = {
+      id: auth.nextUserId++,
+      username,
+      email,
+      password_hash: hashPassword(password),
+      google_sub: null,
+      display_name: displayName,
+      avatar_emoji: AVATAR_EMOJIS[Math.floor(Math.random() * AVATAR_EMOJIS.length)],
+      avatar_color: AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)],
+      motto: 'Never break the chain.',
+      timezone,
+      checkin_time: checkinTime,
+      morning_time: morningTime,
+      morning_enabled: true,
+      night_enabled: true,
+      sound_enabled: true,
+      streak_threshold: 80,
+      notifications_enabled: false,
+      public_leaderboard: true,
+      theme,
+      languages,
+      text_scale: textScale,
+      freeze_tokens: 1,
+      freeze_earned_milestones: 0,
+      created_at: now,
+      updated_at: now,
+    };
+    auth.users.push(newUser);
 
     if (includeStarter) {
-      await seedStarterHabits(db, newUserId, getTodayInTimezone(timezone));
+      await writeUserData(newUser.id, buildStarterUserData(getTodayInTimezone(timezone)));
     }
-
-    const created = await db.get('SELECT * FROM users WHERE id = ?', [newUserId]);
-    const { token } = await createSession(newUserId, req.headers['user-agent'] || '');
+    const { token } = await createSession(newUser.id, req.headers['user-agent'] || '', auth);
 
     return sendJson(
       res,
       201,
-      { user: sanitizeUser(created), token },
+      { user: sanitizeUser(newUser), token },
       { 'Set-Cookie': buildSessionCookie(token, req) }
     );
   }
@@ -170,24 +175,20 @@ export async function handleAuthRoutes(req, res, pathname, user) {
     const body = await readJsonBody(req);
     const identifier = String(body.identifier || body.username || body.email || '').trim().toLowerCase().replace(/^@+/, '');
     const password = String(body.password || '');
-
     if (!identifier || !password) {
       throw new HttpError(400, 'Please enter your username (or email) and password.');
     }
 
+    const auth = await readAuth();
     const found = identifier.includes('@')
-      ? await db.get('SELECT * FROM users WHERE email = ?', [identifier])
-      : await db.get('SELECT * FROM users WHERE username = ?', [identifier]);
+      ? auth.users.find((u) => u.email === identifier)
+      : auth.users.find((u) => u.username === identifier);
 
-    if (!found || !found.password_hash) {
+    if (!found || !found.password_hash || !verifyPassword(password, found.password_hash)) {
       throw new HttpError(401, 'Invalid username/email or password.');
     }
 
-    if (!verifyPassword(password, found.password_hash)) {
-      throw new HttpError(401, 'Invalid username/email or password.');
-    }
-
-    const { token } = await createSession(Number(found.id), req.headers['user-agent'] || '');
+    const { token } = await createSession(found.id, req.headers['user-agent'] || '', auth);
     return sendJson(
       res,
       200,
@@ -201,41 +202,60 @@ export async function handleAuthRoutes(req, res, pathname, user) {
     const body = await readJsonBody(req);
     const gUser = await verifyGoogleIdToken(body.idToken || body.credential);
 
-    let found = await db.get('SELECT * FROM users WHERE google_sub = ?', [gUser.sub]);
+    const auth = await readAuth();
+    let found = auth.users.find((u) => u.google_sub === gUser.sub);
     let isNew = false;
 
     if (!found && gUser.email) {
-      const byEmail = await db.get('SELECT * FROM users WHERE email = ?', [gUser.email]);
+      const byEmail = auth.users.find((u) => u.email === gUser.email);
       if (byEmail) {
-        await db.run('UPDATE users SET google_sub = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [gUser.sub, byEmail.id]);
-        found = await db.get('SELECT * FROM users WHERE id = ?', [byEmail.id]);
+        byEmail.google_sub = gUser.sub;
+        byEmail.updated_at = new Date().toISOString();
+        found = byEmail;
       }
     }
 
     if (!found) {
       isNew = true;
-      const base = (gUser.email.split('@')[0] || 'friend')
-        .toLowerCase()
-        .replace(/[^a-z0-9_.-]/g, '')
-        .slice(0, 18) || 'user';
+      const base = (gUser.email.split('@')[0] || 'friend').toLowerCase().replace(/[^a-z0-9_.-]/g, '').slice(0, 18) || 'user';
       let candidate = base.length >= 3 ? base : `u_${base}`;
       let suffix = 1;
-      while (await db.get('SELECT id FROM users WHERE username = ?', [candidate])) {
+      while (auth.users.some((u) => u.username === candidate)) {
         candidate = `${base.slice(0, 18)}${suffix++}`;
       }
-      const avatarEmoji = AVATAR_EMOJIS[Math.floor(Math.random() * AVATAR_EMOJIS.length)];
-      const avatarColor = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
-      const newUserId = await db.insert(
-        `INSERT INTO users (username, email, password_hash, google_sub, display_name, avatar_emoji, avatar_color, timezone, checkin_time)
-         VALUES (?, ?, NULL, ?, ?, ?, ?, 'Asia/Kolkata', '21:00')`,
-        [candidate, gUser.email || null, gUser.sub, gUser.name.slice(0, 40), avatarEmoji, avatarColor]
-      );
-
-      await seedStarterHabits(db, newUserId, getTodayInTimezone('Asia/Kolkata'));
-      found = await db.get('SELECT * FROM users WHERE id = ?', [newUserId]);
+      const now = new Date().toISOString();
+      found = {
+        id: auth.nextUserId++,
+        username: candidate,
+        email: gUser.email || null,
+        password_hash: null,
+        google_sub: gUser.sub,
+        display_name: gUser.name.slice(0, 40),
+        avatar_emoji: AVATAR_EMOJIS[Math.floor(Math.random() * AVATAR_EMOJIS.length)],
+        avatar_color: AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)],
+        motto: 'Never break the chain.',
+        timezone: 'Asia/Kolkata',
+        checkin_time: '21:00',
+        morning_time: '07:30',
+        morning_enabled: true,
+        night_enabled: true,
+        sound_enabled: true,
+        streak_threshold: 80,
+        notifications_enabled: false,
+        public_leaderboard: true,
+        theme: 'light',
+        languages: ['en'],
+        text_scale: 'normal',
+        freeze_tokens: 1,
+        freeze_earned_milestones: 0,
+        created_at: now,
+        updated_at: now,
+      };
+      auth.users.push(found);
+      await writeUserData(found.id, buildStarterUserData(getTodayInTimezone('Asia/Kolkata')));
     }
 
-    const { token } = await createSession(Number(found.id), req.headers['user-agent'] || '');
+    const { token } = await createSession(found.id, req.headers['user-agent'] || '', auth);
     return sendJson(
       res,
       isNew ? 201 : 200,
@@ -244,126 +264,71 @@ export async function handleAuthRoutes(req, res, pathname, user) {
     );
   }
 
-  // All below require authentication
   if (!user) throw new HttpError(401, 'Please log in to continue.');
 
   if (req.method === 'PATCH' && pathname === '/api/auth/profile') {
     const body = await readJsonBody(req);
-    const updates = [];
-    const params = [];
+    const auth = await readAuth();
+    const target = auth.users.find((u) => Number(u.id) === Number(user.id));
+    if (!target) throw new HttpError(404, 'User not found.');
 
     if (body.displayName !== undefined) {
       const name = String(body.displayName).trim().slice(0, 40);
       if (!name) throw new HttpError(400, 'Display name cannot be empty.');
-      updates.push('display_name = ?');
-      params.push(name);
+      target.display_name = name;
     }
     if (body.username !== undefined) {
       const un = normalizeUsername(body.username);
       const err = validateUsername(un);
       if (err) throw new HttpError(400, err);
-      const taken = await db.get('SELECT id FROM users WHERE username = ? AND id != ?', [un, user.id]);
-      if (taken) throw new HttpError(409, 'Username is already taken.');
-      updates.push('username = ?');
-      params.push(un);
+      if (auth.users.some((u) => u.username === un && u.id !== target.id)) {
+        throw new HttpError(409, 'Username is already taken.');
+      }
+      target.username = un;
     }
     if (body.email !== undefined) {
       const em = body.email ? String(body.email).trim().toLowerCase() : null;
       const err = validateEmail(em);
       if (err) throw new HttpError(400, err);
-      if (em) {
-        const taken = await db.get('SELECT id FROM users WHERE email = ? AND id != ?', [em, user.id]);
-        if (taken) throw new HttpError(409, 'Email is already in use by another account.');
+      if (em && auth.users.some((u) => u.email === em && u.id !== target.id)) {
+        throw new HttpError(409, 'Email is already in use by another account.');
       }
-      updates.push('email = ?');
-      params.push(em);
+      target.email = em;
     }
-    if (body.avatarEmoji !== undefined) {
-      updates.push('avatar_emoji = ?');
-      params.push(String(body.avatarEmoji).trim().slice(0, 8) || '🔥');
+    if (body.avatarEmoji !== undefined) target.avatar_emoji = String(body.avatarEmoji).trim().slice(0, 8) || '🔥';
+    if (body.avatarColor !== undefined && /^#[0-9a-fA-F]{6}$/.test(String(body.avatarColor).trim())) {
+      target.avatar_color = String(body.avatarColor).trim();
     }
-    if (body.avatarColor !== undefined) {
-      const c = String(body.avatarColor).trim();
-      if (/^#[0-9a-fA-F]{6}$/.test(c)) {
-        updates.push('avatar_color = ?');
-        params.push(c);
-      }
-    }
-    if (body.motto !== undefined) {
-      updates.push('motto = ?');
-      params.push(String(body.motto).trim().slice(0, 120));
-    }
+    if (body.motto !== undefined) target.motto = String(body.motto).trim().slice(0, 120);
     if (body.timezone !== undefined) {
-      if (!VALID_TIMEZONES.has(body.timezone)) {
-        throw new HttpError(400, 'Unsupported timezone.');
-      }
-      updates.push('timezone = ?');
-      params.push(body.timezone);
+      if (!VALID_TIMEZONES.has(body.timezone)) throw new HttpError(400, 'Unsupported timezone.');
+      target.timezone = body.timezone;
     }
     if (body.checkinTime !== undefined) {
-      if (!isValidTimeHHMM(body.checkinTime)) {
-        throw new HttpError(400, 'Check-in time must be in HH:MM format (24-hour).');
-      }
-      updates.push('checkin_time = ?');
-      params.push(body.checkinTime);
+      if (!isValidTimeHHMM(body.checkinTime)) throw new HttpError(400, 'Check-in time must be in HH:MM format.');
+      target.checkin_time = body.checkinTime;
     }
     if (body.morningTime !== undefined) {
-      if (!isValidTimeHHMM(body.morningTime)) {
-        throw new HttpError(400, 'Morning reminder time must be in HH:MM format (24-hour).');
-      }
-      updates.push('morning_time = ?');
-      params.push(body.morningTime);
+      if (!isValidTimeHHMM(body.morningTime)) throw new HttpError(400, 'Morning time must be in HH:MM format.');
+      target.morning_time = body.morningTime;
     }
-    if (body.morningEnabled !== undefined) {
-      updates.push('morning_enabled = ?');
-      params.push(body.morningEnabled ? 1 : 0);
-    }
-    if (body.nightEnabled !== undefined) {
-      updates.push('night_enabled = ?');
-      params.push(body.nightEnabled ? 1 : 0);
-    }
-    if (body.soundEnabled !== undefined) {
-      updates.push('sound_enabled = ?');
-      params.push(body.soundEnabled ? 1 : 0);
-    }
+    if (body.morningEnabled !== undefined) target.morning_enabled = Boolean(body.morningEnabled);
+    if (body.nightEnabled !== undefined) target.night_enabled = Boolean(body.nightEnabled);
+    if (body.soundEnabled !== undefined) target.sound_enabled = Boolean(body.soundEnabled);
     if (body.streakThreshold !== undefined) {
       const th = Number(body.streakThreshold);
-      if (!Number.isInteger(th) || th < 50 || th > 100) {
-        throw new HttpError(400, 'Streak target must be between 50% and 100%.');
-      }
-      updates.push('streak_threshold = ?');
-      params.push(th);
+      if (!Number.isInteger(th) || th < 50 || th > 100) throw new HttpError(400, 'Streak target must be between 50% and 100%.');
+      target.streak_threshold = th;
     }
-    if (body.notificationsEnabled !== undefined) {
-      updates.push('notifications_enabled = ?');
-      params.push(body.notificationsEnabled ? 1 : 0);
-    }
-    if (body.publicLeaderboard !== undefined) {
-      updates.push('public_leaderboard = ?');
-      params.push(body.publicLeaderboard ? 1 : 0);
-    }
-    if (body.theme !== undefined) {
-      updates.push('theme = ?');
-      params.push(['dark', 'light', 'ocean'].includes(body.theme) ? body.theme : 'light');
-    }
-    if (body.languages !== undefined) {
-      const langs = parseUserLanguages(body.languages);
-      updates.push('languages = ?');
-      params.push(JSON.stringify(langs));
-    }
-    if (body.textScale !== undefined) {
-      updates.push('text_scale = ?');
-      params.push(body.textScale === 'large' ? 'large' : 'normal');
-    }
+    if (body.notificationsEnabled !== undefined) target.notifications_enabled = Boolean(body.notificationsEnabled);
+    if (body.publicLeaderboard !== undefined) target.public_leaderboard = Boolean(body.publicLeaderboard);
+    if (body.theme !== undefined) target.theme = ['dark', 'light', 'ocean'].includes(body.theme) ? body.theme : 'light';
+    if (body.languages !== undefined) target.languages = parseUserLanguages(body.languages);
+    if (body.textScale !== undefined) target.text_scale = body.textScale === 'large' ? 'large' : 'normal';
 
-    if (updates.length > 0) {
-      updates.push('updated_at = CURRENT_TIMESTAMP');
-      params.push(user.id);
-      await db.run(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params);
-    }
-
-    const updated = await db.get('SELECT * FROM users WHERE id = ?', [user.id]);
-    return sendJson(res, 200, { user: sanitizeUser(updated) });
+    target.updated_at = new Date().toISOString();
+    await writeAuth(auth);
+    return sendJson(res, 200, { user: sanitizeUser(target) });
   }
 
   if (req.method === 'POST' && pathname === '/api/auth/password') {
@@ -373,38 +338,35 @@ export async function handleAuthRoutes(req, res, pathname, user) {
     if (newPassword.length < 6 || newPassword.length > 128) {
       throw new HttpError(400, 'New password must be between 6 and 128 characters.');
     }
-    if (user.password_hash) {
-      if (!verifyPassword(currentPassword, user.password_hash)) {
-        throw new HttpError(401, 'Current password is incorrect.');
-      }
+    const auth = await readAuth();
+    const target = auth.users.find((u) => Number(u.id) === Number(user.id));
+    if (!target) throw new HttpError(404, 'User not found.');
+    if (target.password_hash && !verifyPassword(currentPassword, target.password_hash)) {
+      throw new HttpError(401, 'Current password is incorrect.');
     }
-    const newHash = hashPassword(newPassword);
-    await db.run('UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [newHash, user.id]);
-    await deleteAllUserSessions(user.id);
-    const { token } = await createSession(user.id, req.headers['user-agent'] || '');
-    const freshUser = await db.get('SELECT * FROM users WHERE id = ?', [user.id]);
+    target.password_hash = hashPassword(newPassword);
+    target.updated_at = new Date().toISOString();
+    // Rotate all sessions for this user
+    auth.sessions = auth.sessions.filter((s) => Number(s.user_id) !== Number(target.id));
+    const { token } = await createSession(target.id, req.headers['user-agent'] || '', auth);
     return sendJson(
       res,
       200,
-      { ok: true, user: sanitizeUser(freshUser), token },
+      { ok: true, user: sanitizeUser(target), token },
       { 'Set-Cookie': buildSessionCookie(token, req) }
     );
   }
 
   if (req.method === 'GET' && pathname === '/api/auth/export') {
-    const tasks = await db.all('SELECT * FROM tasks WHERE user_id = ? ORDER BY sort_order ASC, id ASC', [user.id]);
-    const logs = await db.all('SELECT task_id, log_date, completed, completed_at FROM task_logs WHERE user_id = ? ORDER BY log_date DESC', [user.id]);
-    const notes = await db.all('SELECT note_date, content, mood, updated_at FROM daily_notes WHERE user_id = ? ORDER BY note_date DESC', [user.id]);
-    const freezes = await db.all('SELECT freeze_date FROM streak_freezes WHERE user_id = ? ORDER BY freeze_date DESC', [user.id]);
-
+    const userData = await readUserData(user.id);
     const payload = {
       exportedAt: new Date().toISOString(),
       app: 'Never Break',
       user: sanitizeUser(user),
-      tasks,
-      logs,
-      notes,
-      streakFreezes: freezes.map((f) => f.freeze_date),
+      tasks: userData.tasks,
+      logs: userData.logs,
+      notes: userData.notes,
+      streakFreezes: userData.freezes,
     };
     const safeName = user.username.replace(/[^a-z0-9_-]/g, '');
     return sendJson(res, 200, payload, {
@@ -414,14 +376,23 @@ export async function handleAuthRoutes(req, res, pathname, user) {
 
   if (req.method === 'DELETE' && pathname === '/api/auth/account') {
     const body = await readJsonBody(req);
-    if (user.password_hash) {
-      if (!verifyPassword(String(body.password || ''), user.password_hash)) {
+    const auth = await readAuth();
+    const target = auth.users.find((u) => Number(u.id) === Number(user.id));
+    if (!target) throw new HttpError(404, 'User not found.');
+    if (target.password_hash) {
+      if (!verifyPassword(String(body.password || ''), target.password_hash)) {
         throw new HttpError(401, 'Password confirmation failed.');
       }
     } else if (body.confirm !== 'DELETE') {
       throw new HttpError(400, 'Please type DELETE to confirm account removal.');
     }
-    await db.run('DELETE FROM users WHERE id = ?', [user.id]);
+    auth.users = auth.users.filter((u) => Number(u.id) !== Number(user.id));
+    auth.sessions = auth.sessions.filter((s) => Number(s.user_id) !== Number(user.id));
+    await writeAuth(auth);
+    await deleteUserData(user.id);
+    const social = await readSocial();
+    social.cheers = social.cheers.filter((c) => Number(c.from_user_id) !== Number(user.id) && Number(c.to_user_id) !== Number(user.id));
+    await writeSocial(social);
     return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildClearSessionCookie(req) });
   }
 

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadEnvFile } from './env.js';
-import { getDb, isPostgresMode } from './db.js';
+import { getStorageKind } from './store.js';
 import { getAuthUser } from './auth.js';
 import { HttpError, sendJson } from './http.js';
 import { handleAuthRoutes } from './routes/auth.js';
@@ -39,10 +39,7 @@ export function applySecurityHeaders(res, req) {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
 
-  const allowedOrigins = (process.env.CORS_ORIGINS || '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const allowedOrigins = (process.env.CORS_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
   const origin = req.headers.origin;
   if (origin && allowedOrigins.includes(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
@@ -68,7 +65,7 @@ export async function handleApiRequest(req, res) {
       return sendJson(res, 200, {
         ok: true,
         app: 'Never Break',
-        db: isPostgresMode() ? 'postgres' : (process.env.VERCEL ? 'unconfigured' : 'sqlite'),
+        storage: getStorageKind(),
         time: new Date().toISOString(),
       });
     }
@@ -82,7 +79,7 @@ export async function handleApiRequest(req, res) {
         googleClientId: googleClientId || null,
         apkAvailable: hasApk,
         apkUrl: hasApk ? '/downloads/never-break.apk' : null,
-        dbConfigured: isPostgresMode() || !process.env.VERCEL,
+        storage: getStorageKind(),
         defaultTimezone: 'Asia/Kolkata',
         defaultCheckinTime: '21:00',
       });
@@ -120,13 +117,7 @@ export async function handleApiRequest(req, res) {
 
 function serveStatic(req, res, pathname) {
   let cleanPath;
-  try {
-    cleanPath = decodeURIComponent(pathname);
-  } catch {
-    res.writeHead(400);
-    return res.end('Bad Request');
-  }
-
+  try { cleanPath = decodeURIComponent(pathname); } catch { res.writeHead(400); return res.end('Bad Request'); }
   if (cleanPath === '/') cleanPath = '/index.html';
 
   const resolved = path.resolve(PUBLIC_DIR, `.${cleanPath}`);
@@ -137,32 +128,18 @@ function serveStatic(req, res, pathname) {
 
   let filePath = resolved;
   if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-    if (path.extname(cleanPath)) {
-      res.writeHead(404);
-      return res.end('Not found');
-    }
+    if (path.extname(cleanPath)) { res.writeHead(404); return res.end('Not found'); }
     filePath = path.join(PUBLIC_DIR, 'index.html');
   }
 
   const ext = path.extname(filePath).toLowerCase();
   const mime = MIME_TYPES[ext] || 'application/octet-stream';
   const stat = fs.statSync(filePath);
-
-  const headers = {
-    'Content-Type': mime,
-    'Content-Length': stat.size,
-  };
-
-  if (ext === '.apk') {
-    headers['Content-Disposition'] = 'attachment; filename="never-break.apk"';
-  }
-  if (filePath.endsWith('sw.js') || ext === '.html') {
-    headers['Cache-Control'] = 'no-cache';
-  } else if (ext === '.png' || ext === '.svg' || ext === '.woff2') {
-    headers['Cache-Control'] = 'public, max-age=86400';
-  } else {
-    headers['Cache-Control'] = 'public, max-age=300';
-  }
+  const headers = { 'Content-Type': mime, 'Content-Length': stat.size };
+  if (ext === '.apk') headers['Content-Disposition'] = 'attachment; filename="never-break.apk"';
+  if (filePath.endsWith('sw.js') || ext === '.html') headers['Cache-Control'] = 'no-cache';
+  else if (ext === '.png' || ext === '.svg' || ext === '.woff2') headers['Cache-Control'] = 'public, max-age=86400';
+  else headers['Cache-Control'] = 'public, max-age=300';
 
   res.writeHead(200, headers);
   if (req.method === 'HEAD') return res.end();
@@ -173,24 +150,14 @@ export function createAppServer() {
   return http.createServer(async (req, res) => {
     try {
       applySecurityHeaders(res, req);
-      if (req.method === 'OPTIONS') {
-        res.writeHead(204);
-        return res.end();
-      }
+      if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
 
       const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
       const rawPathname = urlObj.pathname;
       const pathname = rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '') : rawPathname;
 
-      if (pathname.startsWith('/api/')) {
-        return handleApiRequest(req, res);
-      }
-
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        res.writeHead(405);
-        return res.end('Method Not Allowed');
-      }
-
+      if (pathname.startsWith('/api/')) return handleApiRequest(req, res);
+      if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end('Method Not Allowed'); }
       return serveStatic(req, res, pathname);
     } catch (err) {
       console.error('[server error]', err);
@@ -199,23 +166,14 @@ export function createAppServer() {
   });
 }
 
-// Start standalone HTTP server when executed directly
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const port = Number(process.env.PORT || 3000);
   const host = process.env.HOST || '0.0.0.0';
-  getDb()
-    .then(() => {
-      const server = createAppServer();
-      server.listen(port, host, () => {
-        console.log(`\n  🔥 Never Break is running at http://localhost:${port}`);
-        console.log(`  🗄️  Database: ${isPostgresMode() ? 'PostgreSQL (cloud)' : 'SQLite (local)'}`);
-        console.log(`  📱 Installable PWA ready + Google Auth: ${process.env.GOOGLE_CLIENT_ID ? 'ENABLED' : 'ready (set GOOGLE_CLIENT_ID in .env)'}`);
-        console.log(`  📦 Android APK file: ${fs.existsSync(APK_PATH) ? 'AVAILABLE (/downloads/never-break.apk)' : 'build guide ready (scripts/build-apk.md)'}\n`);
-      });
-    })
-    .catch((err) => {
-      console.error('Failed to initialize database:', err);
-      process.exit(1);
-    });
+  const server = createAppServer();
+  server.listen(port, host, () => {
+    console.log(`\n  🔥 Never Break is running at http://localhost:${port}`);
+    console.log(`  🗄️  Storage: ${getStorageKind()} (ZERO SQL!)`);
+    console.log(`  📱 Installable PWA ready + Google Auth: ${process.env.GOOGLE_CLIENT_ID ? 'ENABLED' : 'ready (set GOOGLE_CLIENT_ID in .env)'}\n`);
+  });
 }
