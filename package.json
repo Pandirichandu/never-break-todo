@@ -1,0 +1,17 @@
+{
+  "name": "never-break-todo",
+  "version": "1.0.0",
+  "description": "Never Break — Multi-user streak-based daily to-do list, habit tracker, and installable PWA/Android app.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node --no-warnings server/index.js",
+    "dev": "node --no-warnings --watch server/index.js",
+    "icons": "node scripts/generate-icons.mjs",
+    "test": "node --no-warnings --test tests/api.test.js",
+    "check": "node --no-warnings --check server/index.js && node --no-warnings --check server/db.js && node --no-warnings --check server/auth.js && node --no-warnings --check server/streaks.js && node --no-warnings --check server/routes/auth.js && node --no-warnings --check server/routes/tasks.js && node --no-warnings --check server/routes/analytics.js && node --no-warnings --check server/routes/community.js"
+  }
+}
