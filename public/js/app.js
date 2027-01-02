@@ -924,7 +924,7 @@ function renderTodayView() {
   let bannerClass = '';
   let bannerTitleHtml = `${t('checkinTitlePrefix', L, 'inline')} ${live.label12}`;
   let bannerSubHtml = remaining > 0
-    ? `${remaining} · ${t('remainingBannerSub', L, 'inline')}`
+    ? `${remaining} ${t('remainingBannerSub', L, 'inline')}`
     : td.summary.total > 0
     ? t('allDoneBannerSub', L, 'inline')
     : t('noTasksSub', L, 'inline');

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'never-break-shell-v7';
+const CACHE_NAME = 'never-break-shell-v8';
 const APP_SHELL = [
   '/',
   '/index.html',
